@@ -330,7 +330,17 @@ async def test_get_sync_health_no_data(client):
     assert len(result["caveats"]) > 0
 
 
-async def test_get_sync_health_after_ingest(client, db):
+async def test_get_sync_health_after_ingest(client, db, monkeypatch):
+    from datetime import UTC, datetime
+
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 8, 10, 12, 0, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(tools_ops, "datetime", FixedDatetime)
+
     body = _load_full_payload()
     await client.post(
         "/ingest/health", content=body,
