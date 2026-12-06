@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 import aiosqlite
 
 from health_hub.aggregate.rollup import compute_rollup
+from health_hub.aggregate.sleep_dedup import deduplicate_sleep_sessions
 from health_hub.aggregate.timewindow import day_bounds_utc
 from health_hub.contract.payload import Event
 
@@ -134,25 +135,18 @@ async def _recalc_one(
             )
         )
 
+
     # Sleep events: attributed by end_utc (SPEC §7.3).
     cursor = await db.execute(_EVENTS_SLEEP_SQL, (start_utc, end_utc))
-    rows = await cursor.fetchall()
-    for row in rows:
-        events.append(
-            Event(
-                data_type=row[1],
-                start_utc=row[2],
-                end_utc=row[3],
-                value_num=row[4],
-                value_json=row[5],
-            )
-        )
+    sleep_rows = await cursor.fetchall()
 
-    stages: list[dict] = []
     cursor = await db.execute(_STAGES_SQL, (start_utc, end_utc))
     stage_rows = await cursor.fetchall()
+
+    stages_by_session: dict[str, list[dict]] = {}
+
     for row in stage_rows:
-        stages.append(
+        stages_by_session.setdefault(row[0], []).append(
             {
                 "session_event_id": row[0],
                 "stage": row[1],
@@ -161,6 +155,48 @@ async def _recalc_one(
                 "seconds": row[4],
             }
         )
+
+    sleep_sessions = []
+
+    for row in sleep_rows:
+        sleep_sessions.append(
+            {
+                "event_id": row[0],
+                "data_type": row[1],
+                "start_utc": row[2],
+                "end_utc": row[3],
+                "value_num": row[4],
+                "value_json": row[5],
+                "stages": stages_by_session.get(row[0], []),
+            }
+        )
+
+    selected_sessions = deduplicate_sleep_sessions(
+        sleep_sessions,
+        get_start=lambda s: s["start_utc"],
+        get_end=lambda s: s["end_utc"],
+        get_quality=lambda s: (
+            bool(s["stages"]),
+            sum(max(0, st["seconds"]) for st in s["stages"]),
+            len(s["stages"]),
+        ),
+    )
+
+    stages: list[dict] = []
+
+    for session in selected_sessions:
+        events.append(
+            Event(
+                data_type=session["data_type"],
+                start_utc=session["start_utc"],
+                end_utc=session["end_utc"],
+                value_num=session["value_num"],
+                value_json=session["value_json"],
+            )
+        )
+        stages.extend(session["stages"])
+
+
 
     rollup = compute_rollup(local_date, events, stages)
 
